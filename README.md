@@ -27,7 +27,7 @@ On Linux and macOS, you need permission to create a TUN device. Configure routes
 
 The TUN MTU defaults to 1,500 bytes. Change it with `--mtu` or in the desktop app's **TUN settings**.
 
-Whisper opens 5 Wisp connections by default and randomly load balances new TCP streams and UDP flows across them to reduce head-of-line blocking. Change the connection count with `--connections` or **Connections** in the desktop app.
+Whisper opens 5 Wisp connections by default and randomly load balances new TCP streams and UDP flows across them to reduce head-of-line blocking. Change the connection count with `--connections` or **Connections** in the desktop app. Dropped connections and transient session errors automatically reconnect with exponential backoff. `TCP_NODELAY` and WebSocket keepalive pings (every 25 seconds) are enabled by default and can be adjusted in **Advanced** or with `--no-tcp-nodelay`, `--no-ws-ping`, and `--ws-ping-interval`.
 
 Whisper uses native TLS by default. To use Rustls, build with `--no-default-features --features rustls`. Add `gui` to the feature list if you want the desktop app.
 

@@ -1,13 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::{net::SocketAddr, sync::mpsc as ui_channel, time::Duration};
+use std::{sync::mpsc as ui_channel, time::Duration};
 
 use eframe::egui;
 use tokio::{runtime::Runtime, sync::mpsc};
-use whisper::{run_client, Cli, Result, TunOptions, WhisperEvent, WispServer, DEFAULT_CONNECTIONS};
+use whisper::{
+	run_client, Cli, ClientStatus, Result, TunOptions, WhisperEvent, WispServer,
+	DEFAULT_CONNECTIONS, DEFAULT_WS_PING_INTERVAL_SECS,
+};
 
 enum Event {
-	Connected(SocketAddr, usize),
+	Status(ClientStatus),
 	Finished(Result<()>),
 }
 
@@ -18,6 +21,9 @@ struct WhisperApp {
 	connect_ip: String,
 	wisp_v2: bool,
 	connections: usize,
+	tcp_nodelay: bool,
+	ws_ping: bool,
+	ws_ping_interval: u64,
 	tun_name: String,
 	tun: TunOptions,
 	#[cfg(windows)]
@@ -39,6 +45,9 @@ impl WhisperApp {
 			connect_ip: String::new(),
 			wisp_v2: false,
 			connections: DEFAULT_CONNECTIONS,
+			tcp_nodelay: true,
+			ws_ping: true,
+			ws_ping_interval: DEFAULT_WS_PING_INTERVAL_SECS,
 			tun_name: String::new(),
 			#[cfg(windows)]
 			dns: tun.dns.to_string(),
@@ -76,6 +85,9 @@ impl WhisperApp {
 			},
 			wisp_v2: self.wisp_v2,
 			connections: self.connections,
+			no_tcp_nodelay: !self.tcp_nodelay,
+			no_ws_ping: !self.ws_ping,
+			ws_ping_interval: self.ws_ping_interval,
 			cf: false,
 			tun: TunOptions {
 				tun: (!name.is_empty()).then(|| name.to_owned()),
@@ -98,14 +110,15 @@ impl WhisperApp {
 
 	fn connect(&mut self, ctx: &egui::Context) -> Result<()> {
 		let opts = self.options()?;
-		let connections = opts.connections;
 		let (stop, rx) = mpsc::unbounded_channel();
 		let (tx, events) = ui_channel::channel();
 		let ctx = ctx.clone();
 		self.runtime.spawn(async move {
-			let result = run_client(opts, rx, |peer| {
-				let _ = tx.send(Event::Connected(peer, connections));
-				ctx.request_repaint();
+			let status_tx = tx.clone();
+			let status_ctx = ctx.clone();
+			let result = run_client(opts, rx, move |status| {
+				let _ = status_tx.send(Event::Status(status));
+				status_ctx.request_repaint();
 			})
 			.await;
 			let _ = tx.send(Event::Finished(result));
@@ -148,13 +161,52 @@ impl eframe::App for WhisperApp {
 		}
 		while let Some(events) = &self.events {
 			match events.try_recv() {
-				Ok(Event::Connected(peer, 1)) if self.stop.is_some() => {
-					self.status = format!("Connected to {peer}")
-				}
-				Ok(Event::Connected(peer, count)) if self.stop.is_some() => {
-					self.status = format!("Connected to {peer} ({count} connections)")
-				}
-				Ok(Event::Connected(_, _)) => (),
+				Ok(Event::Status(status)) if self.stop.is_some() => match status {
+					ClientStatus::Connecting => {
+						self.failed = false;
+						self.status = "Connecting…".into();
+					}
+					ClientStatus::Connected {
+						peer,
+						active: 1,
+						total: 1,
+					} => {
+						self.failed = false;
+						self.status = format!("Connected to {peer}");
+					}
+					ClientStatus::Connected {
+						peer,
+						active,
+						total,
+					} if active == total => {
+						self.failed = false;
+						self.status = format!("Connected to {peer} ({total} connections)");
+					}
+					ClientStatus::Connected {
+						peer,
+						active: 0,
+						total,
+					} => {
+						self.failed = true;
+						self.status = format!("Reconnecting to {peer} (0/{total} connections)…");
+					}
+					ClientStatus::Connected {
+						peer,
+						active,
+						total,
+					} => {
+						self.failed = false;
+						self.status = format!(
+							"Connected to {peer} ({active}/{total} connections, reconnecting…)"
+						);
+					}
+					ClientStatus::Reconnecting { error, delay } => {
+						self.failed = true;
+						self.status =
+							format!("Reconnecting in {:.1}s ({error})", delay.as_secs_f32());
+					}
+				},
+				Ok(Event::Status(_)) => (),
 				Ok(Event::Finished(result)) => self.finish(result, ctx),
 				Err(ui_channel::TryRecvError::Empty) => break,
 				Err(ui_channel::TryRecvError::Disconnected) => {
@@ -210,6 +262,24 @@ impl eframe::App for WhisperApp {
 							if auto_route {
 								text_field(ui, "DNS server", &mut self.dns, "1.1.1.1");
 							}
+						}
+					});
+					ui.collapsing("Advanced", |ui| {
+						ui.checkbox(
+							&mut self.tcp_nodelay,
+							"TCP_NODELAY (disable Nagle's algorithm)",
+						);
+						ui.checkbox(&mut self.ws_ping, "WebSocket keepalive pings");
+						if self.ws_ping {
+							ui.indent("ws_ping_options", |ui| {
+								ui.horizontal(|ui| {
+									ui.label("Ping interval (seconds)");
+									ui.add(
+										egui::DragValue::new(&mut self.ws_ping_interval)
+											.range(1..=3600),
+									);
+								});
+							});
 						}
 					});
 				});

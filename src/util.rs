@@ -1,4 +1,14 @@
-use std::{future::Future, io, net::SocketAddr, pin::Pin};
+use std::{
+	future::Future,
+	io,
+	net::SocketAddr,
+	pin::Pin,
+	sync::{
+		atomic::{AtomicU64, Ordering},
+		Arc,
+	},
+	time::Duration,
+};
 
 use fastwebsockets::{handshake, FragmentCollectorRead};
 use http_body_util::Empty;
@@ -8,7 +18,12 @@ use hyper::{
 	Request,
 };
 use hyper_util::rt::TokioExecutor;
-use tokio::net::TcpStream;
+use tokio::{
+	io::AsyncWrite,
+	net::TcpStream,
+	sync::{Mutex, Notify},
+	time::{sleep, timeout},
+};
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::{native_tls, TlsConnector};
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
@@ -18,9 +33,184 @@ use tokio_rustls::{
 };
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
 use tokio_util::either::Either;
-use wisp_mux::{extensions::udp::UdpProtocolExtensionBuilder, ClientMux, WispError};
+use wisp_mux::{
+	extensions::udp::UdpProtocolExtensionBuilder,
+	ws::{
+		Frame as WispFrame, LockedWebSocketWrite, OpCode as WispOpCode,
+		WebSocketRead as WispWebSocketRead, WebSocketWrite as WispWebSocketWrite,
+	},
+	ClientMux, WispError,
+};
 
 use crate::{Result, WispServer};
+
+pub const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+pub const DEFAULT_WS_PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy)]
+pub struct WispOptions {
+	pub v2: bool,
+	pub tcp_nodelay: bool,
+	pub ws_ping_interval: Option<Duration>,
+	pub ws_ping_timeout: Duration,
+}
+
+impl Default for WispOptions {
+	fn default() -> Self {
+		Self {
+			v2: false,
+			tcp_nodelay: true,
+			ws_ping_interval: Some(DEFAULT_WS_PING_INTERVAL),
+			ws_ping_timeout: DEFAULT_WS_PING_TIMEOUT,
+		}
+	}
+}
+
+struct RxActivity {
+	count: AtomicU64,
+	notify: Notify,
+}
+
+impl RxActivity {
+	fn new() -> Self {
+		Self {
+			count: AtomicU64::new(0),
+			notify: Notify::new(),
+		}
+	}
+
+	fn record(&self) {
+		self.count.fetch_add(1, Ordering::Release);
+		self.notify.notify_waiters();
+	}
+}
+
+struct PingAwareRead<R> {
+	inner: R,
+	activity: Arc<RxActivity>,
+}
+
+impl<R: WispWebSocketRead + Send> WispWebSocketRead for PingAwareRead<R> {
+	fn wisp_read_frame<'life0, 'life1, 'async_trait>(
+		&'life0 mut self,
+		tx: &'life1 LockedWebSocketWrite,
+	) -> Pin<
+		Box<
+			dyn Future<Output = std::result::Result<WispFrame<'static>, WispError>>
+				+ Send
+				+ 'async_trait,
+		>,
+	>
+	where
+		'life0: 'async_trait,
+		'life1: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async move {
+			loop {
+				let frame = self.inner.wisp_read_frame(tx).await?;
+				self.activity.record();
+				if frame.opcode == WispOpCode::Pong {
+					continue;
+				}
+				return Ok(frame);
+			}
+		})
+	}
+}
+
+struct SharedWebSocketWrite<W>(Arc<Mutex<W>>);
+
+impl<W> Clone for SharedWebSocketWrite<W> {
+	fn clone(&self) -> Self {
+		Self(self.0.clone())
+	}
+}
+
+impl<S: AsyncWrite + Unpin + Send + 'static>
+	SharedWebSocketWrite<fastwebsockets::WebSocketWrite<S>>
+{
+	async fn send_ping(&self) -> std::result::Result<(), WispError> {
+		let mut guard = self.0.lock().await;
+		guard
+			.write_frame(fastwebsockets::Frame::new(
+				true,
+				fastwebsockets::OpCode::Ping,
+				None,
+				fastwebsockets::Payload::Borrowed(&[]),
+			))
+			.await
+			.map_err(Into::into)
+	}
+}
+
+impl<S: AsyncWrite + Unpin + Send + 'static> WispWebSocketWrite
+	for SharedWebSocketWrite<fastwebsockets::WebSocketWrite<S>>
+{
+	fn wisp_write_frame<'life0, 'life1, 'async_trait>(
+		&'life0 mut self,
+		frame: WispFrame<'life1>,
+	) -> Pin<Box<dyn Future<Output = std::result::Result<(), WispError>> + Send + 'async_trait>>
+	where
+		'life0: 'async_trait,
+		'life1: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async move {
+			let mut guard = self.0.lock().await;
+			WispWebSocketWrite::wisp_write_frame(&mut *guard, frame).await
+		})
+	}
+
+	fn wisp_close<'life0, 'async_trait>(
+		&'life0 mut self,
+	) -> Pin<Box<dyn Future<Output = std::result::Result<(), WispError>> + Send + 'async_trait>>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async move {
+			let mut guard = self.0.lock().await;
+			WispWebSocketWrite::wisp_close(&mut *guard).await
+		})
+	}
+}
+
+async fn run_ws_pings<S: AsyncWrite + Unpin + Send + 'static>(
+	writer: SharedWebSocketWrite<fastwebsockets::WebSocketWrite<S>>,
+	activity: Arc<RxActivity>,
+	interval: Duration,
+	ping_timeout: Duration,
+) -> WispError {
+	loop {
+		sleep(interval).await;
+		let notified = activity.notify.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		let rx_before = activity.count.load(Ordering::Acquire);
+		match timeout(ping_timeout, writer.send_ping()).await {
+			Ok(Ok(())) => {}
+			Ok(Err(err)) => return err,
+			Err(_) => {
+				return WispError::WsImplError(
+					io::Error::new(io::ErrorKind::TimedOut, "WebSocket ping write timed out")
+						.into(),
+				);
+			}
+		}
+		if activity.count.load(Ordering::Acquire) == rx_before
+			&& timeout(ping_timeout, notified).await.is_err()
+		{
+			return WispError::WsImplError(
+				io::Error::new(
+					io::ErrorKind::TimedOut,
+					"WebSocket keepalive ping timed out",
+				)
+				.into(),
+			);
+		}
+	}
+}
 
 pub struct WispConnection {
 	pub peer_addr: SocketAddr,
@@ -29,10 +219,21 @@ pub struct WispConnection {
 }
 
 pub async fn connect_to_wisp(opts: &WispServer, v2: bool) -> Result<WispConnection> {
+	connect_to_wisp_with_options(
+		opts,
+		WispOptions {
+			v2,
+			..WispOptions::default()
+		},
+	)
+	.await
+}
+
+pub async fn connect_to_wisp_with_options(
+	opts: &WispServer,
+	wisp: WispOptions,
+) -> Result<WispConnection> {
 	let tls = opts.uses_tls()?;
-	if tls && !cfg!(any(feature = "native-tls", feature = "rustls")) {
-		return Err(io::Error::other("wss:// requires a TLS feature").into());
-	}
 	let authority = opts.url.authority().expect("validated Wisp authority");
 	let host = authority
 		.host()
@@ -46,6 +247,7 @@ pub async fn connect_to_wisp(opts: &WispServer, v2: bool) -> Result<WispConnecti
 	} else {
 		TcpStream::connect((host, port)).await?
 	};
+	socket.set_nodelay(wisp.tcp_nodelay)?;
 	let peer_addr = socket.peer_addr()?;
 
 	#[cfg(any(feature = "native-tls", feature = "rustls"))]
@@ -81,24 +283,58 @@ pub async fn connect_to_wisp(opts: &WispServer, v2: bool) -> Result<WispConnecti
 		.body(Empty::<Bytes>::new())?;
 	let (ws, _) = handshake::client(&TokioExecutor::new(), req, socket).await?;
 	let (rx, tx) = ws.split(tokio::io::split);
+	let activity = Arc::new(RxActivity::new());
+	let read = PingAwareRead {
+		inner: FragmentCollectorRead::new(rx),
+		activity: activity.clone(),
+	};
+	let write = SharedWebSocketWrite(Arc::new(Mutex::new(tx)));
+	let ping_writer = write.clone();
 	let ext: [_; 1] = [Box::new(UdpProtocolExtensionBuilder) as _];
-	let response =
-		ClientMux::create(FragmentCollectorRead::new(rx), tx, v2.then_some(&ext[..])).await?;
-	let (mux, driver) = if v2 {
+	let response = ClientMux::create(read, write, wisp.v2.then_some(&ext[..])).await?;
+	let (mux, driver) = if wisp.v2 {
 		response.with_udp_extension_required().await?
 	} else {
 		response.with_no_required_extensions()
 	};
+	let driver: Pin<Box<dyn Future<Output = std::result::Result<(), WispError>> + Send>> =
+		if let Some(interval) = wisp.ws_ping_interval {
+			let ping_timeout = wisp.ws_ping_timeout;
+			Box::pin(async move {
+				tokio::select! {
+					result = driver => result,
+					err = run_ws_pings(ping_writer, activity, interval, ping_timeout) => Err(err),
+				}
+			})
+		} else {
+			Box::pin(driver)
+		};
 	Ok(WispConnection {
 		peer_addr,
 		mux,
-		driver: Box::pin(driver),
+		driver,
 	})
 }
 
 pub async fn connect_to_wisp_pool(
 	opts: &WispServer,
 	v2: bool,
+	count: usize,
+) -> Result<Vec<WispConnection>> {
+	connect_to_wisp_pool_with_options(
+		opts,
+		WispOptions {
+			v2,
+			..WispOptions::default()
+		},
+		count,
+	)
+	.await
+}
+
+pub async fn connect_to_wisp_pool_with_options(
+	opts: &WispServer,
+	wisp: WispOptions,
 	count: usize,
 ) -> Result<Vec<WispConnection>> {
 	if count == 0 {
@@ -110,15 +346,17 @@ pub async fn connect_to_wisp_pool(
 	}
 	opts.uses_tls()?;
 	if count == 1 {
-		return Ok(vec![connect_to_wisp(opts, v2).await?]);
+		return Ok(vec![connect_to_wisp_with_options(opts, wisp).await?]);
 	}
 	if opts.connect_ip.is_some() {
-		return futures_util::future::try_join_all((0..count).map(|_| connect_to_wisp(opts, v2)))
-			.await;
+		return futures_util::future::try_join_all(
+			(0..count).map(|_| connect_to_wisp_with_options(opts, wisp)),
+		)
+		.await;
 	}
 	// Establish one connection first so DNS resolution and IPv4/IPv6 selection
 	// happen once and every pooled connection reaches the same peer IP.
-	let first = connect_to_wisp(opts, v2).await?;
+	let first = connect_to_wisp_with_options(opts, wisp).await?;
 	let pinned = WispServer {
 		url: opts.url.clone(),
 		connect_ip: Some(first.peer_addr.ip()),
@@ -127,8 +365,10 @@ pub async fn connect_to_wisp_pool(
 	let mut connections = Vec::with_capacity(count);
 	connections.push(first);
 	connections.extend(
-		futures_util::future::try_join_all((1..count).map(|_| connect_to_wisp(&pinned, v2)))
-			.await?,
+		futures_util::future::try_join_all(
+			(1..count).map(|_| connect_to_wisp_with_options(&pinned, wisp)),
+		)
+		.await?,
 	);
 	Ok(connections)
 }

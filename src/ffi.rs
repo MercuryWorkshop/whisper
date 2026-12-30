@@ -3,7 +3,7 @@ use std::{
 	io,
 	net::SocketAddr,
 	ptr,
-	sync::OnceLock,
+	sync::{Arc, OnceLock},
 	time::Duration,
 };
 
@@ -16,14 +16,15 @@ use tokio::{
 use tun_rs::AsyncDevice;
 
 use crate::{
-	start_whisper,
-	util::{connect_to_wisp_pool, WispConnection},
-	WhisperEvent, WispServer, DEFAULT_CONNECTIONS,
+	start_whisper_with_reconnect,
+	util::{connect_to_wisp, connect_to_wisp_pool, WispConnection},
+	ReconnectConfig, Reconnector, WhisperEvent, WispServer, DEFAULT_CONNECTIONS,
 };
 
 enum State {
 	Initialized {
 		connections: Vec<WispConnection>,
+		server: WispServer,
 		tun: AsyncDevice,
 		mtu: u16,
 	},
@@ -97,12 +98,18 @@ pub extern "C" fn whisper_init(fd: c_int, ws: *const c_char, mtu: c_ushort) -> b
 		else {
 			return false;
 		};
+		let pinned = WispServer {
+			url: server.url,
+			connect_ip: Some(connections[0].peer_addr.ip()),
+			http_host: server.http_host,
+		};
 		// The caller transfers ownership of the TUN descriptor to Whisper.
 		let Ok(tun) = (unsafe { AsyncDevice::from_fd(fd) }) else {
 			return false;
 		};
 		*state = Some(State::Initialized {
 			connections,
+			server: pinned,
 			tun,
 			mtu,
 		});
@@ -145,19 +152,28 @@ pub extern "C" fn whisper_start() -> bool {
 		}
 		let Some(State::Initialized {
 			connections,
+			server,
 			tun,
 			mtu,
 		}) = state.take()
 		else {
 			unreachable!()
 		};
-		let (tx, rx) = mpsc::unbounded_channel();
+		let (tx, mut rx) = mpsc::unbounded_channel();
 		*state = Some(State::Running {
 			peer: connections[0].peer_addr,
 			stop: Some(tx),
 		});
 		drop(state);
-		let result = start_whisper(connections, &tun, mtu, rx).await;
+		let reconnect_server = Arc::new(server);
+		let reconnector: Reconnector = Arc::new(move || {
+			let server = reconnect_server.clone();
+			Box::pin(async move { connect_to_wisp(&server, false).await })
+		});
+		let mut reconnect = ReconnectConfig::new(reconnector);
+		reconnect.max_empty_failures = 0;
+		let result =
+			start_whisper_with_reconnect(connections, &tun, mtu, &mut rx, Some(reconnect)).await;
 		drop(tun);
 		*WHISPER.lock().await = None;
 		if let Err(err) = &result {
