@@ -1,203 +1,184 @@
 use std::{
 	ffi::{c_char, c_int, c_ushort, CStr, CString},
+	io,
 	net::SocketAddr,
 	ptr,
 	sync::OnceLock,
+	time::Duration,
 };
 
-use cfg_if::cfg_if;
-use hyper::Uri;
-use log::{info, LevelFilter};
+use log::LevelFilter;
 use tokio::{
 	runtime::{Builder, Runtime},
-	sync::{
-		mpsc::{unbounded_channel, UnboundedSender},
-		Mutex,
-	},
+	sync::{mpsc, Mutex},
+	time::timeout,
 };
-use tun2::{create_as_async, AsyncDevice, Configuration};
-use wisp_mux::ClientMux;
+use tun_rs::AsyncDevice;
 
 use crate::{
 	start_whisper,
-	util::{connect_to_wisp, WhisperError},
-	WhisperEvent, WispServer,
+	util::{connect_to_wisp_pool, WispConnection},
+	WhisperEvent, WispServer, DEFAULT_CONNECTIONS,
 };
 
-struct WhisperInitState {
-	mux: ClientMux,
-	tun: AsyncDevice,
-	mtu: u16,
-	socketaddr: SocketAddr,
+enum State {
+	Initialized {
+		connections: Vec<WispConnection>,
+		tun: AsyncDevice,
+		mtu: u16,
+	},
+	Running {
+		peer: SocketAddr,
+		stop: Option<mpsc::UnboundedSender<WhisperEvent>>,
+	},
 }
 
-struct WhisperRunningState {
-	socketaddr: SocketAddr,
-	channel: UnboundedSender<WhisperEvent>,
-}
+static WHISPER: Mutex<Option<State>> = Mutex::const_new(None);
+static RUNTIME: OnceLock<io::Result<Runtime>> = OnceLock::new();
 
-static WHISPER: Mutex<(Option<WhisperInitState>, Option<WhisperRunningState>)> =
-	Mutex::const_new((None, None));
-
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-
-macro_rules! build_runtime {
-	() => {
-		RUNTIME.get_or_try_init(|| Builder::new_current_thread().enable_all().build())
-	};
+fn runtime() -> Option<&'static Runtime> {
+	RUNTIME
+		.get_or_init(|| Builder::new_multi_thread().enable_all().build())
+		.as_ref()
+		.ok()
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_init_logging(app_name: *const c_char) -> bool {
-	#[allow(unused_variables)]
-	let app_name = unsafe {
-		if app_name.is_null() {
-			return false;
-		}
-		CStr::from_ptr(app_name).to_string_lossy().to_string()
-	};
-	cfg_if! {
-		if #[cfg(target_os = "ios")] {
-			oslog::OsLogger::new(&app_name)
-				.level_filter(LevelFilter::Info)
-				.init().is_ok()
-		} else if #[cfg(target_os = "android")] {
-			android_log::init(app_name).is_ok()
-		} else {
-			simplelog::SimpleLogger::init(LevelFilter::Info, simplelog::Config::default()).is_ok()
-		}
+	if app_name.is_null() {
+		return false;
 	}
+	#[cfg(any(target_os = "android", target_os = "ios"))]
+	let app_name = unsafe { CStr::from_ptr(app_name) }.to_string_lossy();
+	#[cfg(target_os = "ios")]
+	return oslog::OsLogger::new(&app_name)
+		.level_filter(LevelFilter::Info)
+		.init()
+		.is_ok();
+	#[cfg(target_os = "android")]
+	{
+		android_logger::init_once(
+			android_logger::Config::default()
+				.with_tag(app_name.as_bytes())
+				.with_max_level(LevelFilter::Info),
+		);
+		true
+	}
+	#[cfg(not(any(target_os = "android", target_os = "ios")))]
+	return simplelog::SimpleLogger::init(LevelFilter::Info, simplelog::Config::default()).is_ok();
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_init(fd: c_int, ws: *const c_char, mtu: c_ushort) -> bool {
-	let ws = unsafe {
-		if ws.is_null() {
+	if ws.is_null() || mtu < 576 {
+		return false;
+	}
+	let Ok(url) = unsafe { CStr::from_ptr(ws) }.to_string_lossy().parse() else {
+		return false;
+	};
+	let Some(runtime) = runtime() else {
+		return false;
+	};
+	runtime.block_on(async {
+		let mut state = WHISPER.lock().await;
+		if state.is_some() {
 			return false;
 		}
-		CStr::from_ptr(ws).to_string_lossy().to_string()
-	};
-	if let Ok(rt) = build_runtime!() {
-		rt.block_on(async {
-			let mut whisper = WHISPER.lock().await;
-
-			if whisper.0.is_some() || whisper.1.is_some() {
-				return Err(WhisperError::AlreadyInitialized);
-			}
-
-			let (mux, socketaddr) = connect_to_wisp(
-				&WispServer {
-					pty: None,
-					url: Some(Uri::try_from(ws).map_err(WhisperError::other)?),
-				},
-				false,
-			)
-			.await
-			.map_err(WhisperError::Other)?;
-
-			let mut cfg = Configuration::default();
-			cfg.raw_fd(fd);
-			let tun = create_as_async(&cfg).map_err(WhisperError::other)?;
-
-			whisper.0.replace(WhisperInitState {
-				mux,
-				tun,
-				mtu,
-				socketaddr: socketaddr.ok_or(WhisperError::NoSocketAddr)?,
-			});
-			info!("Initialized Whisper.");
-			Ok(())
-		})
-		.is_ok()
-	} else {
-		false
-	}
+		let server = WispServer {
+			url,
+			connect_ip: None,
+			http_host: None,
+		};
+		let Ok(Ok(connections)) = timeout(
+			Duration::from_secs(20),
+			connect_to_wisp_pool(&server, false, DEFAULT_CONNECTIONS),
+		)
+		.await
+		else {
+			return false;
+		};
+		// The caller transfers ownership of the TUN descriptor to Whisper.
+		let Ok(tun) = (unsafe { AsyncDevice::from_fd(fd) }) else {
+			return false;
+		};
+		*state = Some(State::Initialized {
+			connections,
+			tun,
+			mtu,
+		});
+		true
+	})
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_get_ws_ip() -> *mut c_char {
-	if let Ok(rt) = build_runtime!() {
-		let ip = rt.block_on(async {
-			let whisper = WHISPER.lock().await;
-			if let Some(init) = &whisper.0 {
-				CString::new(init.socketaddr.ip().to_string()).map_err(WhisperError::other)
-			} else if let Some(running) = &whisper.1 {
-				CString::new(running.socketaddr.ip().to_string()).map_err(WhisperError::other)
-			} else {
-				Err(WhisperError::NotInitialized)
-			}
-		});
-		match ip {
-			Ok(ptr) => ptr.into_raw(),
-			Err(_) => ptr::null_mut(),
-		}
-	} else {
-		ptr::null_mut()
-	}
+	let Some(runtime) = runtime() else {
+		return ptr::null_mut();
+	};
+	runtime.block_on(async {
+		let state = WHISPER.lock().await;
+		let peer = match &*state {
+			Some(State::Initialized { connections, .. }) => connections[0].peer_addr,
+			Some(State::Running { peer, .. }) => *peer,
+			None => return ptr::null_mut(),
+		};
+		CString::new(peer.ip().to_string()).map_or(ptr::null_mut(), CString::into_raw)
+	})
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_free(s: *mut c_char) {
-	unsafe {
-		if s.is_null() {
-			return;
-		}
-		let _ = CString::from_raw(s);
-	};
+	if !s.is_null() {
+		drop(unsafe { CString::from_raw(s) });
+	}
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_start() -> bool {
-	if let Ok(rt) = build_runtime!() {
-		rt.block_on(async {
-			let mut whisper = WHISPER.lock().await;
-			if whisper.1.is_some() {
-				return Err(WhisperError::AlreadyStarted);
-			}
-			let WhisperInitState {
-				mux,
-				tun,
-				mtu,
-				socketaddr,
-			} = whisper.0.take().ok_or(WhisperError::NotInitialized)?;
-			let (channel, rx) = unbounded_channel();
-			whisper.1.replace(WhisperRunningState {
-				channel,
-				socketaddr,
-			});
-			// unlock so other stuff can be called
-			drop(whisper);
-			info!("Starting Whisper...");
-			let ret = start_whisper(mux, tun, mtu, rx)
-				.await
-				.map_err(WhisperError::Other);
-			info!("Whisper finished with ret: {:?}", ret);
-			ret
-		})
-		.is_ok()
-	} else {
-		false
-	}
+	let Some(runtime) = runtime() else {
+		return false;
+	};
+	runtime.block_on(async {
+		let mut state = WHISPER.lock().await;
+		if !matches!(*state, Some(State::Initialized { .. })) {
+			return false;
+		}
+		let Some(State::Initialized {
+			connections,
+			tun,
+			mtu,
+		}) = state.take()
+		else {
+			unreachable!()
+		};
+		let (tx, rx) = mpsc::unbounded_channel();
+		*state = Some(State::Running {
+			peer: connections[0].peer_addr,
+			stop: Some(tx),
+		});
+		drop(state);
+		let result = start_whisper(connections, &tun, mtu, rx).await;
+		drop(tun);
+		*WHISPER.lock().await = None;
+		if let Err(err) = &result {
+			log::error!("Whisper tunnel ended: {err}");
+		}
+		result.is_ok()
+	})
 }
 
 #[no_mangle]
 pub extern "C" fn whisper_stop() -> bool {
-	if let Ok(rt) = build_runtime!() {
-		rt.block_on(async {
-			let mut whisper = WHISPER.lock().await;
-			if whisper.1.is_none() {
-				return Err(WhisperError::NotStarted);
-			}
-			let WhisperRunningState { channel, .. } =
-				whisper.1.take().ok_or(WhisperError::NotInitialized)?;
-			channel
-				.send(WhisperEvent::EndFut)
-				.map_err(WhisperError::other)?;
-			info!("Told Whisper to stop.");
-			Ok(())
-		})
-		.is_ok()
-	} else {
+	let Some(runtime) = runtime() else {
+		return false;
+	};
+	runtime.block_on(async {
+		let mut state = WHISPER.lock().await;
+		if let Some(State::Running { stop, .. }) = &mut *state {
+			return stop
+				.take()
+				.is_some_and(|tx| tx.send(WhisperEvent::EndFut).is_ok());
+		}
 		false
-	}
+	})
 }

@@ -1,214 +1,134 @@
-use std::{error::Error, fmt::Display, net::SocketAddr, process::abort};
+use std::{future::Future, io, net::SocketAddr, pin::Pin};
 
-use async_trait::async_trait;
-use bytes::Bytes;
 use fastwebsockets::{handshake, FragmentCollectorRead};
-use futures_util::Future;
 use http_body_util::Empty;
 use hyper::{
-	header::{CONNECTION, UPGRADE},
-	rt::Executor,
+	body::Bytes,
+	header::{CONNECTION, HOST, UPGRADE},
 	Request,
 };
-use log::info;
+use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpStream;
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::{native_tls, TlsConnector};
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 use tokio_rustls::{
-	rustls::{ClientConfig, RootCertStore},
+	rustls::{crypto::aws_lc_rs, pki_types::ServerName, ClientConfig, RootCertStore},
 	TlsConnector,
 };
+#[cfg(any(feature = "native-tls", feature = "rustls"))]
 use tokio_util::either::Either;
-use wisp_mux::{
-	extensions::{udp::UdpProtocolExtensionBuilder, ProtocolExtensionBuilder},
-	ws::{Frame, LockedWebSocketWrite, WebSocketRead, WebSocketWrite},
-	ClientMux, WispError,
-};
+use wisp_mux::{extensions::udp::UdpProtocolExtensionBuilder, ClientMux, WispError};
 
-use crate::{pty::open_pty, WispServer};
+use crate::{Result, WispServer};
 
-pub struct SpawnExecutor;
+pub struct WispConnection {
+	pub peer_addr: SocketAddr,
+	pub(crate) mux: ClientMux,
+	pub(crate) driver: Pin<Box<dyn Future<Output = std::result::Result<(), WispError>> + Send>>,
+}
 
-impl<Fut> Executor<Fut> for SpawnExecutor
-where
-	Fut: Future + Send + 'static,
-	Fut::Output: Send + 'static,
-{
-	fn execute(&self, fut: Fut) {
-		tokio::spawn(fut);
+pub async fn connect_to_wisp(opts: &WispServer, v2: bool) -> Result<WispConnection> {
+	let tls = opts.uses_tls()?;
+	if tls && !cfg!(any(feature = "native-tls", feature = "rustls")) {
+		return Err(io::Error::other("wss:// requires a TLS feature").into());
 	}
+	let authority = opts.url.authority().expect("validated Wisp authority");
+	let host = authority
+		.host()
+		.trim_start_matches('[')
+		.trim_end_matches(']');
+	let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
+
+	// Overriding the TCP destination does not change the hostname used for TLS.
+	let socket = if let Some(ip) = opts.connect_ip {
+		TcpStream::connect((ip, port)).await?
+	} else {
+		TcpStream::connect((host, port)).await?
+	};
+	let peer_addr = socket.peer_addr()?;
+
+	#[cfg(any(feature = "native-tls", feature = "rustls"))]
+	let socket = if tls {
+		#[cfg(feature = "native-tls")]
+		let tls_stream = TlsConnector::from(native_tls::TlsConnector::new()?)
+			.connect(host, socket)
+			.await?;
+		#[cfg(all(feature = "rustls", not(feature = "native-tls")))]
+		let tls_stream = {
+			let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+			let config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+				.with_safe_default_protocol_versions()?
+				.with_root_certificates(roots)
+				.with_no_client_auth();
+			TlsConnector::from(std::sync::Arc::new(config))
+				.connect(ServerName::try_from(host.to_owned())?, socket)
+				.await?
+		};
+		Either::Left(tls_stream)
+	} else {
+		Either::Right(socket)
+	};
+
+	let req = Request::builder()
+		.method("GET")
+		.uri(opts.url.path_and_query().map_or("/", |path| path.as_str()))
+		.header(HOST, opts.http_host.as_ref().unwrap_or(authority).as_str())
+		.header(UPGRADE, "websocket")
+		.header(CONNECTION, "Upgrade")
+		.header("Sec-WebSocket-Key", handshake::generate_key())
+		.header("Sec-WebSocket-Version", "13")
+		.body(Empty::<Bytes>::new())?;
+	let (ws, _) = handshake::client(&TokioExecutor::new(), req, socket).await?;
+	let (rx, tx) = ws.split(tokio::io::split);
+	let ext: [_; 1] = [Box::new(UdpProtocolExtensionBuilder) as _];
+	let response =
+		ClientMux::create(FragmentCollectorRead::new(rx), tx, v2.then_some(&ext[..])).await?;
+	let (mux, driver) = if v2 {
+		response.with_udp_extension_required().await?
+	} else {
+		response.with_no_required_extensions()
+	};
+	Ok(WispConnection {
+		peer_addr,
+		mux,
+		driver: Box::pin(driver),
+	})
 }
 
-#[derive(Debug)]
-pub enum WhisperError {
-	UriHasNoScheme,
-	UriHasInvalidScheme,
-	UriHasNoHost,
-	NoSocketAddr,
-	NotInitialized,
-	AlreadyInitialized,
-	NotStarted,
-	AlreadyStarted,
-	ChannelExited,
-	Other(Box<dyn Error>),
-}
-
-impl Display for WhisperError {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::UriHasNoScheme => write!(f, "URI has no scheme"),
-			Self::UriHasInvalidScheme => write!(f, "URI has invalid scheme"),
-			Self::UriHasNoHost => write!(f, "URI has no host"),
-			Self::NoSocketAddr => write!(f, "No socket addr"),
-			Self::NotInitialized => write!(f, "Whisper not initialized"),
-			Self::AlreadyInitialized => write!(f, "Whisper already initialized"),
-			Self::NotStarted => write!(f, "Whisper not started"),
-			Self::AlreadyStarted => write!(f, "Whisper already started"),
-			Self::ChannelExited => write!(f, "Channel exited"),
-			Self::Other(err) => err.fmt(f),
-		}
-	}
-}
-
-impl Error for WhisperError {}
-
-impl WhisperError {
-	pub fn other(err: impl Error + 'static) -> Self {
-		Self::Other(Box::new(err))
-	}
-}
-
-pub enum EitherWebSocketRead<L: WebSocketRead, R: WebSocketRead> {
-	Left(L),
-	Right(R),
-}
-
-#[async_trait]
-impl<L: WebSocketRead + Send, R: WebSocketRead + Send> WebSocketRead for EitherWebSocketRead<L, R> {
-	async fn wisp_read_frame(
-		&mut self,
-		tx: &LockedWebSocketWrite,
-	) -> Result<Frame<'static>, WispError> {
-		match self {
-			Self::Left(read) => read.wisp_read_frame(tx).await,
-			Self::Right(read) => read.wisp_read_frame(tx).await,
-		}
-	}
-}
-
-pub enum EitherWebSocketWrite<L: WebSocketWrite, R: WebSocketWrite> {
-	Left(L),
-	Right(R),
-}
-
-#[async_trait]
-impl<L: WebSocketWrite + Send, R: WebSocketWrite + Send> WebSocketWrite
-	for EitherWebSocketWrite<L, R>
-{
-	async fn wisp_write_frame(&mut self, frame: Frame<'_>) -> Result<(), WispError> {
-		match self {
-			Self::Left(write) => write.wisp_write_frame(frame).await,
-			Self::Right(write) => write.wisp_write_frame(frame).await,
-		}
-	}
-
-	async fn wisp_close(&mut self) -> Result<(), WispError> {
-		match self {
-			Self::Left(write) => write.wisp_close().await,
-			Self::Right(write) => write.wisp_close().await,
-		}
-	}
-}
-
-pub async fn connect_to_wisp(
+pub async fn connect_to_wisp_pool(
 	opts: &WispServer,
 	v2: bool,
-) -> Result<(ClientMux, Option<SocketAddr>), Box<dyn Error>> {
-	let (rx, tx, socketaddr) = if let Some(pty) = &opts.pty {
-		info!("Connecting to PTY: {:?}", pty);
-		let (rx, tx) = open_pty(pty).await?;
-		(
-			EitherWebSocketRead::Right(rx),
-			EitherWebSocketWrite::Right(tx),
-			None,
+	count: usize,
+) -> Result<Vec<WispConnection>> {
+	if count == 0 {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"Connection count must be at least 1",
 		)
-	} else if let Some(url) = &opts.url {
-		info!("Connecting to WebSocket: {:?}", url);
-
-		let tls = match url.scheme_str().ok_or(WhisperError::UriHasNoScheme)? {
-			"wss" => Ok(true),
-			"ws" => Ok(false),
-			_ => Err(Box::new(WhisperError::UriHasInvalidScheme)),
-		}?;
-		let host = url.host().ok_or(WhisperError::UriHasNoHost)?;
-		let port = url.port_u16().unwrap_or(if tls { 443 } else { 80 });
-
-		let socket = TcpStream::connect(format!("{}:{}", host, port)).await?;
-		let peer_addr = socket.peer_addr()?;
-		let socket = if tls {
-			#[cfg(feature = "native-tls")]
-			let cx = TlsConnector::from(native_tls::TlsConnector::builder().build()?);
-			#[cfg(feature = "rustls")]
-			let cx = {
-				let mut root_cert_store = RootCertStore::empty();
-				root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-				let config = ClientConfig::builder()
-					.with_root_certificates(root_cert_store)
-					.with_no_client_auth();
-				TlsConnector::from(std::sync::Arc::new(config))
-			};
-			#[cfg(feature = "rustls")]
-			let host = rustls_pki_types::ServerName::try_from(host.to_string())?;
-			Either::Left(cx.connect(host, socket).await?)
-		} else {
-			Either::Right(socket)
-		};
-
-		let req = Request::builder()
-			.method("GET")
-			.uri(url.path())
-			.header("Host", host)
-			.header(UPGRADE, "websocket")
-			.header(CONNECTION, "upgrade")
-			.header(
-				"Sec-WebSocket-Key",
-				fastwebsockets::handshake::generate_key(),
-			)
-			.header("Sec-WebSocket-Version", "13")
-			.body(Empty::<Bytes>::new())?;
-
-		let (ws, _) = handshake::client(&SpawnExecutor, req, socket).await?;
-
-		let (rx, tx) = ws.split(tokio::io::split);
-		let rx = FragmentCollectorRead::new(rx);
-		(
-			EitherWebSocketRead::Left(rx),
-			EitherWebSocketWrite::Left(tx),
-			Some(peer_addr),
-		)
-	} else {
-		unreachable!("neither pty nor url specified");
+		.into());
+	}
+	opts.uses_tls()?;
+	if count == 1 {
+		return Ok(vec![connect_to_wisp(opts, v2).await?]);
+	}
+	if opts.connect_ip.is_some() {
+		return futures_util::future::try_join_all((0..count).map(|_| connect_to_wisp(opts, v2)))
+			.await;
+	}
+	// Establish one connection first so DNS resolution and IPv4/IPv6 selection
+	// happen once and every pooled connection reaches the same peer IP.
+	let first = connect_to_wisp(opts, v2).await?;
+	let pinned = WispServer {
+		url: opts.url.clone(),
+		connect_ip: Some(first.peer_addr.ip()),
+		http_host: opts.http_host.clone(),
 	};
-
-	let ext: &[Box<dyn ProtocolExtensionBuilder + Send + Sync>] =
-		&[Box::new(UdpProtocolExtensionBuilder)];
-
-	let muxresp = ClientMux::create(rx, tx, if v2 { Some(ext) } else { None }).await?;
-
-	let (mux, fut) = if v2 {
-		muxresp.with_udp_extension_required().await?
-	} else {
-		muxresp.with_no_required_extensions()
-	};
-
-	tokio::spawn(async move {
-		if let Err(err) = fut.await {
-			eprintln!("Error in Wisp multiplexor future: {:?}", err);
-			abort();
-		}
-	});
-
-	info!("Connected.");
-	Ok((mux, socketaddr))
+	let mut connections = Vec::with_capacity(count);
+	connections.push(first);
+	connections.extend(
+		futures_util::future::try_join_all((1..count).map(|_| connect_to_wisp(&pinned, v2)))
+			.await?,
+	);
+	Ok(connections)
 }
