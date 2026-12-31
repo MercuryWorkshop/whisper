@@ -6,11 +6,11 @@ rust-version = "1.95"
 default-run = "whisper"
 
 [lib]
-crate-type = ["staticlib", "lib"]
+crate-type = ["cdylib", "staticlib", "lib"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "links", "x11", "wayland"], optional = true }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"], optional = true }
 fastwebsockets = { version = "0.8.1", features = ["unstable-split", "upgrade", "simdutf8"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 http = "1.6.0"
@@ -47,17 +47,62 @@ windows-sys = { version = "0.101.0", features = [
 oslog = "0.2.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.2", features = ["native-activity"] }
 android_logger = "0.15.1"
+jni = "0.22.5"
 
 [dev-dependencies]
 hyper = { version = "1.13.1", features = ["server"] }
 
 [features]
 default = ["native-tls"]
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "eframe/clipboard", "eframe/links", "eframe/x11", "eframe/wayland"]
+android = ["dep:eframe", "eframe/android-native-activity", "rustls"]
 rustls = ["dep:tokio-rustls", "dep:webpki-roots"]
 native-tls = ["dep:tokio-native-tls"]
 
 [[bin]]
 name = "whisper-gui"
 required-features = ["gui"]
+
+[package.metadata.android]
+package = "org.mercuryworkshop.whisper"
+apk_name = "whisper"
+java_sources = "android/java"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
+[package.metadata.android.application]
+label = "Whisper"
+
+[[package.metadata.android.application.activity]]
+name = ".WhisperActivity"
+exported = true
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden"
+intent_filter = [{ actions = ["android.intent.action.MAIN"], categories = ["android.intent.category.LAUNCHER"] }]
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "whisper"
+
+[[package.metadata.android.application.service]]
+name = ".WhisperVpnService"
+permission = "android.permission.BIND_VPN_SERVICE"
+exported = true
+foreground_service_type = "specialUse"
+intent_filter = [{ actions = ["android.net.VpnService"] }]

@@ -15,19 +15,21 @@ use std::{
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket};
 use tokio::{
-	io::copy_bidirectional_with_sizes,
+	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
 	sync::{mpsc, Mutex},
 	task::JoinSet,
 	time::{sleep, timeout},
 };
-use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tun_rs::AsyncDevice;
-use wisp_mux::{ClientMux, CloseReason, StreamType, WispError};
+use wisp_mux::{ClientMux, CloseReason, MuxStream, StreamType, WispError};
 
 use crate::{util::WispConnection, Result, WhisperEvent};
 
-const TCP_SOCKET_BUFFER_SIZE: u32 = 1024 * 1024;
-const TCP_COPY_BUFFER_SIZE: usize = 64 * 1024;
+// Asymmetric TCP buffers: large download window to prevent backpressuring wisp-mux,
+// tighter upload window and chunk size so local TCP backpressure avoids satellite uplink bloat.
+const TCP_SEND_BUFFER_SIZE: u32 = 1024 * 1024;
+const TCP_RECV_BUFFER_SIZE: u32 = 128 * 1024;
+const TCP_UPLOAD_CHUNK_SIZE: usize = 16 * 1024;
 const STACK_CHANNEL_CAPACITY: usize = 4096;
 const TCP_CHANNEL_CAPACITY: usize = 2048;
 const UDP_CHANNEL_CAPACITY: usize = 1024;
@@ -199,8 +201,8 @@ pub async fn start_whisper_with_reconnect(
 		.stack_buffer_size(STACK_CHANNEL_CAPACITY)
 		.tcp_buffer_size(TCP_CHANNEL_CAPACITY)
 		.udp_buffer_size(UDP_CHANNEL_CAPACITY)
-		.tcp_recv_buffer_size(TCP_SOCKET_BUFFER_SIZE)
-		.tcp_send_buffer_size(TCP_SOCKET_BUFFER_SIZE)
+		.tcp_recv_buffer_size(TCP_RECV_BUFFER_SIZE)
+		.tcp_send_buffer_size(TCP_SEND_BUFFER_SIZE)
 		.build()?;
 	let (mut stack_tx, mut stack_rx) = stack.split();
 	let tcp = tcp.expect("TCP enabled");
@@ -416,6 +418,49 @@ fn log_stream_end(proto: &str, dest: SocketAddr, reason: Option<CloseReason>, re
 	}
 }
 
+async fn relay_tcp_stream<S>(local: S, remote: MuxStream) -> Result<()>
+where
+	S: AsyncRead + AsyncWrite + Unpin,
+{
+	let (mut local_read, mut local_write) = tokio::io::split(local);
+	let (remote_read, remote_write) = remote.into_split();
+
+	let upload = async {
+		let mut buf = vec![0u8; TCP_UPLOAD_CHUNK_SIZE];
+		loop {
+			let n = local_read.read(&mut buf).await?;
+			if n == 0 {
+				// Local side half-closed (SHUT_WR). Wisp has no half-close, so keep
+				// `remote_write` alive until the remote side finishes sending data.
+				return Result::Ok(());
+			}
+			remote_write.write(&buf[..n]).await?;
+		}
+	};
+	let download = async {
+		while let Some(bytes) = remote_read.read().await {
+			local_write.write_all(&bytes).await?;
+		}
+		let _ = local_write.shutdown().await;
+		Result::Ok(())
+	};
+
+	tokio::pin!(upload);
+	tokio::pin!(download);
+	let mut upload_done = false;
+	loop {
+		tokio::select! {
+			result = &mut upload, if !upload_done => {
+				result?;
+				upload_done = true;
+			}
+			result = &mut download => {
+				return result;
+			}
+		}
+	}
+}
+
 async fn forward_tcp(mut listener: TcpListener, pool: &MuxPool, allow_empty: bool) {
 	let mut tasks = JoinSet::new();
 	loop {
@@ -426,7 +471,7 @@ async fn forward_tcp(mut listener: TcpListener, pool: &MuxPool, allow_empty: boo
 				}
 			}
 			stream = listener.next() => {
-				let Some((mut local, _, dest)) = stream else { return };
+				let Some((local, _, dest)) = stream else { return };
 				let Some(mux) = pool.pick() else {
 					if allow_empty {
 						log::debug!("Dropped TCP stream to {dest}: no active Wisp connections");
@@ -446,16 +491,7 @@ async fn forward_tcp(mut listener: TcpListener, pool: &MuxPool, allow_empty: boo
 						}
 					};
 					let closer = stream.get_close_handle();
-					let mut remote = stream.into_io().into_asyncrw().compat();
-					let result = copy_bidirectional_with_sizes(
-						&mut local,
-						&mut remote,
-						TCP_COPY_BUFFER_SIZE,
-						TCP_COPY_BUFFER_SIZE,
-					)
-					.await
-					.map(|_| ())
-					.map_err(Into::into);
+					let result = relay_tcp_stream(local, stream).await;
 					log_stream_end("TCP", dest, closer.get_close_reason(), result);
 				});
 			}

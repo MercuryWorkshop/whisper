@@ -1,6 +1,6 @@
 use std::{
 	io,
-	net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+	net::{IpAddr, Ipv4Addr, SocketAddr},
 	sync::{Arc, Mutex as StdMutex},
 	time::{Duration, Instant},
 };
@@ -8,22 +8,28 @@ use std::{
 use clap::{Args, Parser};
 use http::{uri::Authority, Uri};
 use log::{info, warn};
+#[cfg(not(target_os = "android"))]
 use tokio::{
 	net::lookup_host,
 	process::{Child, Command},
+};
+use tokio::{
 	sync::mpsc::UnboundedReceiver,
 	time::{sleep, timeout},
 };
+#[cfg(not(target_os = "android"))]
 use tun_rs::DeviceBuilder;
 
+#[cfg(not(target_os = "android"))]
+use crate::util::WispConnection;
 use crate::{
 	tunnel::{
 		backoff_delay, start_whisper_with_reconnect, ReconnectConfig, Reconnector,
 		DEFAULT_RECONNECT_INITIAL_DELAY, DEFAULT_RECONNECT_MAX_DELAY, RECONNECT_HEALTHY_DURATION,
 	},
 	util::{
-		connect_to_wisp_pool_with_options, connect_to_wisp_with_options, WispConnection,
-		WispOptions, DEFAULT_WS_PING_INTERVAL, DEFAULT_WS_PING_TIMEOUT,
+		connect_to_wisp_pool_with_options, connect_to_wisp_with_options, WispOptions,
+		DEFAULT_WS_PING_INTERVAL, DEFAULT_WS_PING_TIMEOUT,
 	},
 	Result, WhisperEvent,
 };
@@ -33,7 +39,7 @@ pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = DEFAULT_WS_PING_INTERVAL.as_secs(
 const DEFAULT_MTU: u16 = 1500;
 const DEFAULT_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 10, 2);
 const DEFAULT_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 const DEFAULT_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 
 #[derive(Debug, Clone)]
@@ -114,8 +120,8 @@ pub struct TunOptions {
 	#[cfg(windows)]
 	#[arg(long)]
 	pub no_auto_route: bool,
-	/// Windows DNS server to use when automatic routing is enabled.
-	#[cfg(windows)]
+	/// DNS server to use when automatic routing is enabled.
+	#[cfg(any(windows, target_os = "android"))]
 	#[arg(long, default_value_t = DEFAULT_DNS)]
 	pub dns: Ipv4Addr,
 }
@@ -130,7 +136,7 @@ impl Default for TunOptions {
 			dest: None,
 			#[cfg(windows)]
 			no_auto_route: false,
-			#[cfg(windows)]
+			#[cfg(any(windows, target_os = "android"))]
 			dns: DEFAULT_DNS,
 		}
 	}
@@ -205,6 +211,7 @@ fn invalid_input(message: &str) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[cfg(not(target_os = "android"))]
 enum SessionOutcome {
 	Stopped,
 	Fatal(Box<dyn std::error::Error + Send + Sync>),
@@ -214,6 +221,7 @@ enum SessionOutcome {
 	},
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_fatal_local_io(err: &io::Error) -> bool {
 	matches!(
 		err.kind(),
@@ -230,6 +238,7 @@ async fn sleep_or_stop(delay: Duration, stop: &mut UnboundedReceiver<WhisperEven
 }
 
 /// Connect, create the TUN device, then forward and automatically reconnect on errors until stopped.
+#[cfg(not(target_os = "android"))]
 pub async fn run_client(
 	opts: Cli,
 	mut stop: UnboundedReceiver<WhisperEvent>,
@@ -305,6 +314,7 @@ pub async fn run_client(
 	}
 }
 
+#[cfg(not(target_os = "android"))]
 async fn run_session<F>(
 	opts: &Cli,
 	#[cfg(windows)] wintun: &str,
@@ -492,6 +502,7 @@ where
 	}
 }
 
+#[cfg(not(target_os = "android"))]
 async fn connect(opts: &Cli) -> Result<(Vec<WispConnection>, WispServer, Option<Child>)> {
 	let wisp_opts = opts.wisp_options();
 	if !opts.cf {
@@ -513,7 +524,7 @@ async fn connect(opts: &Cli) -> Result<(Vec<WispConnection>, WispServer, Option<
 		.await?
 		.collect();
 	info!("Keep the cloudflared endpoint outside the TUN routes: {addresses:?}");
-	let local = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+	let local = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
 	let mut command = Command::new("cloudflared");
 	command.args([
 		"access",
@@ -556,4 +567,127 @@ async fn connect(opts: &Cli) -> Result<(Vec<WispConnection>, WispServer, Option<
 		status = child.wait() => return Err(io::Error::other(format!("cloudflared exited: {}", status?)).into()),
 	};
 	Ok((connections, local_wisp, Some(child)))
+}
+
+/// Connect and forward over an already-created TUN device (such as Android's VpnService),
+/// automatically reconnecting on errors until stopped.
+pub async fn run_client_on_tun(
+	opts: Cli,
+	tun: tun_rs::AsyncDevice,
+	mut stop: UnboundedReceiver<WhisperEvent>,
+	on_status: impl FnMut(ClientStatus) + Send + 'static,
+) -> Result<()> {
+	opts.wisp.uses_tls()?;
+	if opts.connections == 0 {
+		return Err(invalid_input("Connection count must be at least 1").into());
+	}
+	if opts.tun.mtu < 576 {
+		return Err(invalid_input("TUN MTU must be at least 576 bytes").into());
+	}
+	let status_cb = Arc::new(StdMutex::new(on_status));
+	let notify = |status: ClientStatus| {
+		let mut guard = status_cb.lock().unwrap_or_else(|err| err.into_inner());
+		guard(status);
+	};
+	let wisp_opts = opts.wisp_options();
+	let mut session_streak = 0u32;
+
+	loop {
+		if stop.try_recv().is_ok() || stop.is_closed() {
+			return Ok(());
+		}
+		notify(ClientStatus::Connecting);
+
+		let connect_result = tokio::select! {
+			biased;
+			_ = stop.recv() => return Ok(()),
+			result = timeout(
+				Duration::from_secs(20),
+				connect_to_wisp_pool_with_options(&opts.wisp, wisp_opts, opts.connections),
+			) => match result {
+				Ok(inner) => inner,
+				Err(_) => Err(io::Error::new(
+					io::ErrorKind::TimedOut,
+					"Timed out connecting to the Wisp server",
+				)
+				.into()),
+			}
+		};
+
+		let (err, established_at) = match connect_result {
+			Err(err) => (err, None),
+			Ok(connections) => {
+				let peer_addr = connections[0].peer_addr;
+				let total = connections.len();
+				if total == 1 {
+					info!("Wisp connected to {peer_addr}");
+				} else {
+					info!("Wisp connected to {peer_addr} ({total} connections)");
+				}
+				let established_at = Instant::now();
+				notify(ClientStatus::Connected {
+					peer: peer_addr,
+					active: total,
+					total,
+				});
+
+				let reconnect_server = Arc::new(WispServer {
+					url: opts.wisp.url.clone(),
+					connect_ip: Some(peer_addr.ip()),
+					http_host: opts.wisp.http_host.clone(),
+				});
+				let reconnector: Reconnector = Arc::new(move || {
+					let server = reconnect_server.clone();
+					Box::pin(async move { connect_to_wisp_with_options(&server, wisp_opts).await })
+				});
+				let mut reconnect_cfg = ReconnectConfig::new(reconnector);
+				let pool_status_cb = status_cb.clone();
+				reconnect_cfg.on_pool_change = Some(Arc::new(move |active, total| {
+					let mut guard = pool_status_cb.lock().unwrap_or_else(|err| err.into_inner());
+					guard(ClientStatus::Connected {
+						peer: peer_addr,
+						active,
+						total,
+					});
+				}));
+
+				match start_whisper_with_reconnect(
+					connections,
+					&tun,
+					opts.tun.mtu,
+					&mut stop,
+					Some(reconnect_cfg),
+				)
+				.await
+				{
+					Ok(()) => return Ok(()),
+					Err(err) => (err, Some(established_at)),
+				}
+			}
+		};
+
+		if stop.try_recv().is_ok() || stop.is_closed() {
+			return Ok(());
+		}
+		if established_at.is_some_and(|t| t.elapsed() >= RECONNECT_HEALTHY_DURATION) {
+			session_streak = 0;
+		}
+		let delay = backoff_delay(
+			DEFAULT_RECONNECT_INITIAL_DELAY,
+			DEFAULT_RECONNECT_MAX_DELAY,
+			session_streak,
+		);
+		session_streak = session_streak.saturating_add(1);
+		warn!(
+			"Wisp connection error: {err}; reconnecting in {:.1}s",
+			delay.as_secs_f32()
+		);
+		notify(ClientStatus::Reconnecting {
+			error: err.to_string(),
+			delay,
+		});
+		if sleep_or_stop(delay, &mut stop).await {
+			return Ok(());
+		}
+	}
 }

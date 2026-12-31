@@ -7,7 +7,7 @@ use std::{
 		atomic::{AtomicU64, Ordering},
 		Arc,
 	},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use fastwebsockets::{handshake, FragmentCollectorRead};
@@ -67,21 +67,40 @@ impl Default for WispOptions {
 }
 
 struct RxActivity {
+	started_at: Instant,
 	count: AtomicU64,
+	last_rx_ms: AtomicU64,
 	notify: Notify,
 }
 
 impl RxActivity {
 	fn new() -> Self {
 		Self {
+			started_at: Instant::now(),
 			count: AtomicU64::new(0),
+			last_rx_ms: AtomicU64::new(0),
 			notify: Notify::new(),
 		}
 	}
 
+	fn now_ms(&self) -> u64 {
+		self.started_at
+			.elapsed()
+			.as_millis()
+			.try_into()
+			.unwrap_or(u64::MAX)
+	}
+
 	fn record(&self) {
+		self.last_rx_ms.store(self.now_ms(), Ordering::Release);
 		self.count.fetch_add(1, Ordering::Release);
 		self.notify.notify_waiters();
+	}
+
+	fn idle_duration(&self) -> Duration {
+		let now = self.now_ms();
+		let last = self.last_rx_ms.load(Ordering::Acquire);
+		Duration::from_millis(now.saturating_sub(last))
 	}
 }
 
@@ -183,7 +202,15 @@ async fn run_ws_pings<S: AsyncWrite + Unpin + Send + 'static>(
 	ping_timeout: Duration,
 ) -> WispError {
 	loop {
-		sleep(interval).await;
+		// Wait until no frame has been received for `interval` so keepalive pings
+		// do not contend with active upload/download traffic for the write lock.
+		loop {
+			let idle = activity.idle_duration();
+			if idle >= interval {
+				break;
+			}
+			sleep(interval.saturating_sub(idle)).await;
+		}
 		let notified = activity.notify.notified();
 		tokio::pin!(notified);
 		notified.as_mut().enable();

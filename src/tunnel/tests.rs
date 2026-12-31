@@ -1205,3 +1205,80 @@ async fn ws_keepalive_ping_times_out_on_unresponsive_peer() -> Result<()> {
 	.await??;
 	Ok(())
 }
+
+#[tokio::test]
+async fn relay_tcp_stream_preserves_response_after_local_half_close() -> Result<()> {
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let peer = listener.local_addr()?;
+	let authority = peer.to_string();
+	let server =
+		Cli::try_parse_from(["whisper", "--url", &format!("ws://{authority}/wisp/")])?.wisp;
+	let (stop_tx, mut stop_rx) = watch::channel(false);
+
+	let serve = async {
+		let (mux, driver) =
+			accept_wisp_server(&listener, false, "/wisp/".into(), authority.clone()).await?;
+		tokio::pin!(driver);
+		loop {
+			tokio::select! {
+				_ = stop_rx.changed() => {
+					let _ = tokio::join!(mux.close(), &mut driver);
+					break;
+				}
+				_ = &mut driver => break,
+				accepted = mux.server_new_stream() => {
+					let Some((_, stream)) = accepted else { break };
+					tokio::spawn(async move {
+						let req = stream.read().await.expect("request payload");
+						assert_eq!(req, b"GET / HTTP/1.0\r\n\r\n".as_slice());
+						// Simulate server delay after the client has already called SHUT_WR.
+						tokio::time::sleep(Duration::from_millis(50)).await;
+						let _ = stream.write(b"HTTP/1.0 200 OK\r\n\r\nhello".to_vec()).await;
+						let _ = stream.close(CloseReason::Voluntary).await;
+					});
+				}
+			}
+		}
+		Result::Ok(())
+	};
+
+	let client = async {
+		let connection = connect_to_wisp(&server, false).await?;
+		let (pool, mut drivers) = split_connections(vec![connection]);
+		let mut reconnects = JoinSet::new();
+
+		let work = async {
+			let mux = pool.pick().expect("active connection");
+			let remote = mux
+				.client_new_stream(StreamType::Tcp, "192.0.2.90".into(), 80)
+				.await?;
+			let (mut app, local) = tokio::io::duplex(4096);
+			let relay = tokio::spawn(async move { relay_tcp_stream(local, remote).await });
+
+			app.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
+			// Half-close write side before reading response.
+			app.shutdown().await?;
+
+			let mut response = Vec::new();
+			app.read_to_end(&mut response).await?;
+			assert_eq!(response, b"HTTP/1.0 200 OK\r\n\r\nhello");
+			relay.await??;
+
+			let _ = stop_tx.send(true);
+			Result::Ok(())
+		};
+
+		tokio::select! {
+			result = work => result,
+			result = drive_connections(&mut drivers, &mut reconnects, &pool, 1, None) => {
+				Err(io::Error::other(format!("Client closed early: {result:?}")).into())
+			}
+		}
+	};
+
+	timeout(Duration::from_secs(5), async {
+		tokio::try_join!(serve, client)
+	})
+	.await??;
+	Ok(())
+}

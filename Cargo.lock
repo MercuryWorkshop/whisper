@@ -4504,6 +4504,7 @@ dependencies = [
 name = "whisper"
 version = "0.1.0"
 dependencies = [
+ "android-activity",
  "android_logger",
  "clap",
  "eframe",
@@ -4513,6 +4514,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jni",
  "log",
  "netstack-smoltcp",
  "oslog",

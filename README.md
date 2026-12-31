@@ -31,6 +31,23 @@ Whisper opens 5 Wisp connections by default and randomly load balances new TCP s
 
 Whisper uses native TLS by default. To use Rustls, build with `--no-default-features --features rustls`. Add `gui` to the feature list if you want the desktop app.
 
+The desktop and Android apps automatically remember your last-used connection settings across launches.
+
+## Android
+
+Whisper runs the same `eframe`/`egui` UI on Android using a minimal Rust-centric build via [`cargo-apk2`](https://github.com/mzdk100/cargo-apk2) (no Android Studio or Gradle required) and a small Java `VpnService` wrapper in `android/java/`.
+
+1. Install the Rust Android target and `cargo-apk2`:
+   ```sh
+   rustup target add aarch64-linux-android
+   cargo install cargo-apk2
+   ```
+2. Install only the minimal Android Command-Line Tools (not Android Studio) with `platforms;android-35`, `build-tools;35.0.0`, and `ndk` (set `ANDROID_HOME` and `ANDROID_NDK_ROOT`), plus a JDK (`javac`).
+3. Build (and optionally install/run over `adb`) the APK using Rustls:
+   ```sh
+   cargo apk2 build --no-default-features --features android --lib --release
+   ```
+
 ## Override the server IP
 
 Keep the server hostname in the Wisp URL. In the desktop app, enable **Override server IP** and enter **Connect IP**. In the CLI, use `--connect-ip`. For example:
